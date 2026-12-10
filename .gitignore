@@ -35,6 +35,8 @@ Firmware/gui/selftest.log
 
 .*
 !.gitignore
+!/.github/
+!/.releaserc.json
 
 open-jii/
 

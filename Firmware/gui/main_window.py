@@ -39,6 +39,7 @@ from PySide6.QtWidgets import (
 import device_manager
 import paths
 import protocol
+from app_version import VERSION
 from data_buffer import BmeBuffer, SpecBuffer
 from recorder import Recorder
 from serial_worker import SerialWorker
@@ -130,7 +131,7 @@ class TimeAxisItem(pg.AxisItem):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("CO2Dot / MiniPAR Controller")
+        self.setWindowTitle(f"CO2Dot / MiniPAR Controller {VERSION}")
         self.resize(1280, 800)
 
         # State

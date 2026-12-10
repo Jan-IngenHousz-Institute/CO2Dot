@@ -2,23 +2,75 @@ name: Build GUI
 
 on:
   push:
-    paths:
-      - 'Firmware/gui/**'
-      - '.github/workflows/buildGUI.yml'
+    branches: [main]
   pull_request:
     paths:
       - 'Firmware/gui/**'
       - '.github/workflows/buildGUI.yml'
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: co2dot-gui-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
   # Headless runners have no display; the self-test builds real widgets.
   QT_QPA_PLATFORM: offscreen
+  RELEASE_TOOLS: packaging/release-tools
 
 jobs:
+  pr-version:
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: version
+        env:
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          last=$(git describe --tags --abbrev=0 --match 'gui/v[0-9]*' || echo gui/v0.0.0)
+          suffix="dev.${GITHUB_RUN_NUMBER}"
+          if [[ -n "$PR" ]]; then suffix="pr.$PR"; fi
+          echo "version=${last#gui/v}+${suffix}" >> "$GITHUB_OUTPUT"
+
+  main-version:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: packaging/release-tools/package-lock.json
+      - run: npm ci --prefix "$RELEASE_TOOLS" --ignore-scripts --no-audit --no-fund
+      - id: version
+        run: |
+          version=$(node "$RELEASE_TOOLS/preview.mjs")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: [pr-version, main-version]
+    if: >-
+      !cancelled() && (needs.pr-version.result == 'success'
+      || (needs.main-version.result == 'success' && needs.main-version.outputs.version != ''))
     runs-on: ${{ matrix.os }}
+    env:
+      VERSION: ${{ needs.pr-version.outputs.version || needs.main-version.outputs.version }}
     # One platform failing should not hide the state of the other two.
     strategy:
       fail-fast: false
@@ -46,6 +98,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -75,6 +129,17 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
           pip install pyinstaller
+
+      - name: Stamp the version
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os
+          from pathlib import Path
+
+          version = os.environ["VERSION"]
+          Path("app_version.py").write_text(f"VERSION = {version!r}\n", encoding="utf-8")
+          PY
 
       - name: Build
         run: pyinstaller --noconfirm CO2Dot-Controller.spec
@@ -145,3 +210,61 @@ jobs:
           name: CO2Dot-Controller-${{ matrix.asset }}
           path: Firmware/gui/CO2Dot-Controller-${{ matrix.asset }}.*
           if-no-files-found: error
+
+  release:
+    needs: [main-version, build]
+    if: >-
+      !cancelled() && github.event_name == 'push' && needs.main-version.result == 'success'
+      && needs.main-version.outputs.version != '' && needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.main-version.outputs.version }}
+      EXPECTED_TAG: gui/v${{ needs.main-version.outputs.version }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: CO2Dot-Controller-*
+          merge-multiple: true
+          path: out
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: packaging/release-tools/package-lock.json
+      - name: Publish release
+        run: |
+          set -euo pipefail
+          assets=(CO2Dot-Controller-linux-x64.tar.gz CO2Dot-Controller-macos-arm64.zip CO2Dot-Controller-windows-x64.exe)
+          (
+            cd out
+            for asset in "${assets[@]}"; do test -s "$asset"; done
+            sha256sum "${assets[@]}" > SHA256SUMS
+          )
+
+          # A failed publish can leave a tag and a draft. Re-run failed jobs to finish it.
+          if git show-ref --verify --quiet "refs/tags/$EXPECTED_TAG"; then
+            test "$(git rev-parse "refs/tags/${EXPECTED_TAG}^{commit}")" = "$GITHUB_SHA"
+            draft=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq \
+              ".[] | select(.tag_name == \"$EXPECTED_TAG\") | .draft")
+            if [[ -z "$draft" ]]; then
+              gh release create "$EXPECTED_TAG" --verify-tag --draft --title "CO2Dot Controller $VERSION" --generate-notes
+              draft=true
+            fi
+            if [[ "$draft" == true ]]; then
+              gh release upload "$EXPECTED_TAG" "${assets[@]/#/out/}" out/SHA256SUMS --clobber
+              gh release edit "$EXPECTED_TAG" --draft=false
+            fi
+          else
+            npm ci --prefix "$RELEASE_TOOLS" --ignore-scripts --no-audit --no-fund
+            "$RELEASE_TOOLS/node_modules/.bin/semantic-release"
+          fi
+
+          state=$(gh release view "$EXPECTED_TAG" --json isDraft,assets \
+            --jq '"\(.isDraft) \([.assets[].name] | sort | join(" "))"')
+          test "$state" = "false ${assets[*]} SHA256SUMS"
