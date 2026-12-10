@@ -21,6 +21,8 @@ sys.path.insert(0, os.path.dirname(__file__))
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication
 
+from app_version import VERSION
+
 
 # Every module a packaged build has to contain. Most are imported lazily at
 # runtime (optional features), and the third-party ones below resolve their
@@ -72,6 +74,7 @@ SELFTEST_LOG = "selftest.log"
 
 def _configure_app(app: QApplication) -> None:
     app.setApplicationName("CO2Dot Controller")
+    app.setApplicationVersion(VERSION)
     app.setOrganizationName("JII")
 
 
